@@ -18,10 +18,33 @@ where
     parse_into(tokenizer, parser, Q::default())
 }
 
-pub fn parse_into<T, P, Q>(
+pub fn parse_into<T, P, Q>(tokenizer: T, parser: P, output: Q) -> Result<Q, ParseErrorsFor<P, T>>
+where
+    P: Parser<T::Token>,
+    T: Tokenizer,
+    Q: Extend<Expression<T::Position, P::BinaryOperator, P::UnaryOperator, P::Term>>,
+{
+    parse_with_mode(tokenizer, parser, output, false)
+}
+
+/// Like [`parse`], but return only the first error and stop requesting tokens
+/// as soon as a tokenizer or parser error is encountered.
+///
+/// Pass a mutable reference to the tokenizer to resume after the offending token.
+pub fn parse_fail_fast<T, P, Q>(tokenizer: T, parser: P) -> Result<Q, ParseErrorsFor<P, T>>
+where
+    P: Parser<T::Token>,
+    T: Tokenizer,
+    Q: Default + Extend<Expression<T::Position, P::BinaryOperator, P::UnaryOperator, P::Term>>,
+{
+    parse_with_mode(tokenizer, parser, Q::default(), true)
+}
+
+fn parse_with_mode<T, P, Q>(
     mut tokenizer: T,
     parser: P,
     output: Q,
+    fail_fast: bool,
 ) -> Result<Q, ParseErrorsFor<P, T>>
 where
     P: Parser<T::Token>,
@@ -31,8 +54,13 @@ where
     let mut state = ParseState::with_output(parser, output);
     while let Some(token) = tokenizer.next_token() {
         state.parse_result(token);
+        if fail_fast && state.has_error() {
+            // A single token can trigger several diagnostics during recovery.
+            state.errors.truncate(1);
+            return Err(state.errors.into());
+        }
     }
-    state.finish()
+    state.finish_with_mode(fail_fast)
 }
 
 /// Parses until a single term has been completed.
@@ -173,7 +201,14 @@ where
         !self.errors.is_empty()
     }
 
-    pub fn finish(mut self) -> Result<Q, ParseErrors<P::Error, TokErr, Idx>> {
+    pub fn finish(self) -> Result<Q, ParseErrors<P::Error, TokErr, Idx>> {
+        self.finish_with_mode(false)
+    }
+
+    fn finish_with_mode(
+        mut self,
+        fail_fast: bool,
+    ) -> Result<Q, ParseErrors<P::Error, TokErr, Idx>> {
         if self.state != State::PostTerm {
             if let Some(el) = self.stack.pop() {
                 if let Some(kind) = el.operator.expression_kind_no_rhs() {
@@ -190,13 +225,19 @@ where
                             start: self.end_of_input.clone(),
                             end: self.end_of_input.clone(),
                         },
-                    })
+                    });
+                    if fail_fast {
+                        return Err(self.errors.into());
+                    }
                 }
                 if el.order.is_delimiter() {
                     self.errors.push(ParseError {
                         kind: ParseErrorKind::UnmatchedLeftDelimiter,
                         span: el.span,
-                    })
+                    });
+                    if fail_fast {
+                        return Err(self.errors.into());
+                    }
                 }
             }
         }
@@ -211,7 +252,10 @@ where
                 self.errors.push(ParseError {
                     kind: ParseErrorKind::UnmatchedLeftDelimiter,
                     span: el.span,
-                })
+                });
+                if fail_fast {
+                    break;
+                }
             }
         }
         if self.errors.is_empty() {
@@ -993,6 +1037,61 @@ mod tests {
             state.finish().unwrap_err();
         }
         Ok(())
+    }
+
+    #[test]
+    fn fail_fast_preserves_valid_output() -> anyhow::Result<()> {
+        let tokens = || SimpleTokenizer::new(StrSource::new("2 * (3 + 4)"));
+        let expected = parse::<_, _, Vec<_>>(tokens(), SimpleExprContext)?;
+        let actual = super::parse_fail_fast::<_, _, Vec<_>>(tokens(), SimpleExprContext)?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn fail_fast_stops_at_first_error() {
+        let mut tokens = SimpleTokenizer::new(StrSource::new("(5 5 + 4"));
+        let errors = super::parse_fail_fast::<_, _, Vec<_>>(&mut tokens, SimpleExprContext)
+            .unwrap_err()
+            .errors;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].span.into_range(), 3..4);
+        assert!(matches!(
+            errors[0].kind,
+            ParseErrorKind::UnexpectedToken {
+                expected: EXPECT_OPERATOR
+            }
+        ));
+        assert_eq!(tokens.next_token().unwrap().unwrap().kind.0, "+");
+    }
+
+    #[test]
+    fn fail_fast_stops_on_tokenizer_error() {
+        type TestToken = crate::token::Token<(&'static str, SimpleCharSetTokenKind), usize>;
+        let stream = std::iter::once(Err::<TestToken, _>("bad token"))
+            .chain(std::iter::from_fn(|| panic!("read past tokenizer error")));
+        let errors = super::parse_fail_fast::<_, _, Vec<_>>(
+            crate::token::IterTokenizer(stream),
+            SimpleExprContext,
+        )
+        .unwrap_err()
+        .errors;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].kind, ParseErrorKind::Tokenizer("bad token"));
+    }
+
+    #[test_case("[ 1 + )", 6..7 ; "two errors on the same token")]
+    #[test_case("((1 +", 5..5 ; "multiple errors at end of input")]
+    #[test_case("((1", 1..2 ; "unclosed delimiters")]
+    fn fail_fast_reports_only_the_first_error(input: &str, span: Range<usize>) {
+        let errors = super::parse_fail_fast::<_, _, Vec<_>>(
+            SimpleTokenizer::new(StrSource::new(input)),
+            SimpleExprContext,
+        )
+        .unwrap_err()
+        .errors;
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].span.into_range(), span);
     }
 
     #[test_case("1 )", &[(ParseErrorKind::UnmatchedRightDelimiter, 2..3)] ; "unmatched right paren" )]
